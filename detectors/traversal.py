@@ -13,7 +13,7 @@ TRAVERSAL_PATTERNS = [
     (re.compile(r"\.\./"), "Relative traversal sequence (../) detected", "High"),
     (re.compile(r"\.\.\\"), "Windows-style traversal sequence (..\\) detected", "High"),
     (re.compile(r"%2e%2e%2f", re.IGNORECASE), "URL-encoded traversal sequence detected", "High"),
-    (re.compile(r"etc/passwd", re.IGNORECASE), "Sensitive Linux file path (/etc/passwd) referenced", "Very High"),
+    (re.compile(r"(?:etc/passwd|etc/shadow|etc/hosts|proc/self/environ)", re.IGNORECASE), "Sensitive Linux file path referenced", "Very High"),
     (re.compile(r"boot\.ini", re.IGNORECASE), "Sensitive Windows file path (boot.ini) referenced", "Very High"),
 ]
 

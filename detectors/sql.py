@@ -16,10 +16,11 @@ import re
 # Confidence is per-pattern — not all SQL Injection signals are equally strong.
 SQLI_PATTERNS = [
     (re.compile(r"(\bunion\b.{0,20}\bselect\b)", re.IGNORECASE), "UNION SELECT keyword sequence detected", "Very High"),
-    (re.compile(r"(\bor\b\s+\d+\s*=\s*\d+)", re.IGNORECASE), "Boolean tautology (OR 1=1 style) detected", "High"),
-    (re.compile(r"(--|#|/\*)"), "SQL comment sequence detected", "Medium"),
-    (re.compile(r"(\binformation_schema\b)", re.IGNORECASE), "information_schema enumeration attempt detected", "High"),
-    (re.compile(r"(\bdrop\b\s+\btable\b)", re.IGNORECASE), "DROP TABLE keyword detected", "High"),
+    (re.compile(r"\b(?:or|and)\b\s+\d+\s*=\s*\d+", re.IGNORECASE), "Boolean tautology (OR/AND 1=1 style) detected", "High"),
+    (re.compile(r"(--\s|--$|'--|'#|\s#|/\*)"), "SQL comment sequence detected", "Medium"),
+    (re.compile(r"(\binformation_schema\b)", re.IGNORECASE), "information_schema enumeration attempt detected", "Very High"),
+    (re.compile(r"\bextractvalue\s*\(", re.IGNORECASE), "extractvalue() error-based injection detected", "High"),
+    (re.compile(r"(\bdrop\b\s+\btable\b)", re.IGNORECASE), "DROP TABLE keyword detected", "Very High"),
     (re.compile(r"('.*(\bor\b|\band\b).*')", re.IGNORECASE), "Quoted boolean injection pattern detected", "High"),
 ]
 
@@ -32,9 +33,11 @@ def detect(data: dict):
     from utils.normalize import normalize
 
     payload = normalize(data.get("payload", "") or "")
+    url = normalize(data.get("url", "") or "")
+    combined = f"{url} {payload}"
 
     for pattern, evidence, confidence in SQLI_PATTERNS:
-        if pattern.search(payload):
+        if pattern.search(combined):
             return {
                 "attack_type": "SQL Injection",
                 "confidence": confidence,

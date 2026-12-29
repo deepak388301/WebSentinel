@@ -10,7 +10,7 @@ import re
 # Each tuple is (compiled regex, evidence, confidence).
 XSS_PATTERNS = [
     (re.compile(r"<script.*?>", re.IGNORECASE), "Inline <script> tag detected", "Very High"),
-    (re.compile(r"on\w+\s*=\s*['\"]", re.IGNORECASE), "Inline JS event handler (onerror=, onload=, etc.) detected", "High"),
+    (re.compile(r"on\w+\s*=\s*[^\s>]+", re.IGNORECASE), "Inline JS event handler (onerror=, onload=, etc.) detected", "High"),
     (re.compile(r"javascript\s*:", re.IGNORECASE), "javascript: URI scheme detected", "High"),
     (re.compile(r"<img[^>]+onerror", re.IGNORECASE), "Image tag with onerror payload detected", "High"),
     (re.compile(r"%3Cscript", re.IGNORECASE), "URL-encoded <script> tag detected", "High"),

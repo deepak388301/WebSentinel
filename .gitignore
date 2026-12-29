@@ -1,45 +1,50 @@
-# Python
+﻿# Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
 *.so
+*.egg
 *.egg-info/
-dist/
+.eggs/
 build/
-
-# Virtual environments
-venv/
+dist/
 .venv/
+venv/
 env/
 
 # Environment / secrets
 .env
 .env.*
-*.pem
-
-# Google OAuth (Gmail alerting) — never commit tokens or client secrets
+!.env.example
 credentials.json
 token.json
+*.pem
+*.key
 
-# Database
+# Local database
+instance/
 *.db
+*.sqlite
+*.sqlite3
 
-# IDE / editor
-.idea/
-.vscode/
-*.swp
-*.swo
-*~
-
-# Testing / coverage
+# Test / coverage
 .pytest_cache/
 .coverage
+.coverage.*
 htmlcov/
 coverage.xml
+pytest_failures*.txt
+full_run*.txt
+corpus_run*.txt
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
 
 # Logs
-server.log
+*.log
+logs/
 
-# Instance / uploads
-instance/
+# Flask / Gunicorn
+*.pid

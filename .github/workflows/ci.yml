@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     services:
       postgres:
@@ -36,7 +36,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-dev.txt
 
       - name: Run migrations against Postgres
         env:
@@ -44,9 +44,13 @@ jobs:
           WEBSENTINEL_DB_URI: postgresql+psycopg://websentinel:websentinel@localhost:5432/websentinel_test
           # The app refuses to start without an admin password (fail-fast).
           WEBSENTINEL_ADMIN_PASS: ci-test
+          WEBSENTINEL_SECRET_KEY: ci-secret
         run: flask db upgrade
 
       - name: Run tests
         env:
           WEBSENTINEL_DB_URI: postgresql+psycopg://websentinel:websentinel@localhost:5432/websentinel_test
-        run: pytest -v
+          WEBSENTINEL_SECRET_KEY: ci-secret
+        run: |
+          pytest -v
+          pytest -q tests/test_attack_corpus.py -ra

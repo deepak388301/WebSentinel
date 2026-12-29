@@ -14,6 +14,7 @@ later if the schema grows.
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from flask_sqlalchemy import SQLAlchemy
+from utils.cvss import severity_from_score
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -77,6 +78,9 @@ class Incident(db.Model):
     evidence = db.Column(db.Text)                             # what specifically matched
     recommendation = db.Column(db.Text)
     mitre_technique = db.Column(db.String(20))                # e.g. T1190
+    cvss_vector = db.Column(db.String(120))
+    cvss_score = db.Column(db.Numeric(3, 1))
+    cvss_rationale = db.Column(db.Text)
     status = db.Column(db.String(20), default="Open")         # Open (detected, forwarded) / Blocked (403'd)
     created_at = db.Column(db.DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -91,6 +95,10 @@ class Incident(db.Model):
             "evidence": self.evidence,
             "recommendation": self.recommendation,
             "mitre_technique": self.mitre_technique,
+            "cvss_vector": self.cvss_vector,
+            "cvss_score": float(self.cvss_score) if self.cvss_score is not None else None,
+            "cvss_severity": severity_from_score(self.cvss_score) if self.cvss_score is not None else None,
+            "cvss_rationale": self.cvss_rationale,
             "status": self.status,
             "created_at": ts.strftime("%Y-%m-%d %H:%M:%S") if ts else None,
         }

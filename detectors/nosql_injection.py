@@ -16,7 +16,7 @@ NOSQLI_PATTERNS = [
     (re.compile(r'"\$or"\s*:', re.IGNORECASE), 'MongoDB "$or" query operator detected', "High"),
     (re.compile(r'"\$and"\s*:', re.IGNORECASE), 'MongoDB "$and" query operator detected', "High"),
     (re.compile(r'"\$exists"\s*:', re.IGNORECASE), 'MongoDB "$exists" query operator detected', "High"),
-    (re.compile(r'"\$in"\s*:', re.IGNORECASE), 'MongoDB "$in" query operator detected', "High"),
+    (re.compile(r'"\$(?:in|nin)"\s*:', re.IGNORECASE), 'MongoDB "$in"/"$nin" query operator detected', "High"),
 ]
 
 

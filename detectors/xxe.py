@@ -38,6 +38,9 @@ def _is_xml_content_type(headers: str) -> bool:
     # but NOT non-XML vendor types like application/vnd.ms-excel.
     if any(lower.lstrip().startswith(p) or f" {p}" in lower for p in _XML_TYPE_PREFIXES):
         return True
+    media_types = re.findall(r"[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*", lower)
+    if any(ct.split(";", 1)[0].strip().endswith("+xml") for ct in media_types):
+        return True
     return False
 
 

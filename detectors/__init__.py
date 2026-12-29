@@ -10,7 +10,8 @@ and add it to DETECTOR_MODULES below. Nothing else in the app needs to change.
 from . import sql, xss, traversal, brute_force, enumeration, command_injection, nosql_injection, ssrf, xxe
 
 DETECTOR_MODULES = [sql, xss, traversal, brute_force, enumeration, command_injection, nosql_injection, ssrf, xxe]
-PRE_FORWARD_DETECTORS = [sql, xss, traversal, enumeration, command_injection, nosql_injection, ssrf, xxe]  # All except brute_force
+# Derive the pre-forward pass so newly-added detectors cannot be omitted.
+PRE_FORWARD_DETECTORS = [m for m in DETECTOR_MODULES if m is not brute_force]
 
 
 def run_pre_forward_detectors(data: dict):

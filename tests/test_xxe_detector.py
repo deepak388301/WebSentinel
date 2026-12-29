@@ -96,3 +96,13 @@ def test_detect_with_text_xml():
     result = detect(data)
     assert result is not None
     assert result["attack_type"] == "XXE"
+
+
+def test_detect_with_xml_structured_suffix():
+    data = {
+        "payload": '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>',
+        "headers": '{"Content-Type": "application/vnd.example+xml"}',
+    }
+    result = detect(data)
+    assert result is not None
+    assert result["attack_type"] == "XXE"

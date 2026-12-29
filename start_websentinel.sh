@@ -21,8 +21,8 @@ fi
 echo "Starting WebSentinel..."
 echo "  Target:  $TARGET"
 echo "  Proxy:   http://0.0.0.0:$PORT"
-echo "  Dashboard: http://0.0.0.0:$PORT/websentinel/"
+echo "  Dashboard: http://localhost:$PORT/websentinel/"
 echo ""
 echo "Press Ctrl+C to stop."
 
-exec gunicorn --bind 0.0.0.0:"$PORT" proxy_app:app
+exec gunicorn --preload --bind 0.0.0.0:"$PORT" proxy_app:app

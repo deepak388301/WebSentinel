@@ -31,7 +31,7 @@ services:
       # No fallback: an unset variable stays unset so the app's own fail-fast
       # refuses to start with a default password.
       WEBSENTINEL_ADMIN_PASS: ${WEBSENTINEL_ADMIN_PASS}
-      WEBSENTINEL_SECRET_KEY: ${WEBSENTINEL_SECRET_KEY:-changeme-generate-a-random-secret}
+      WEBSENTINEL_SECRET_KEY: ${WEBSENTINEL_SECRET_KEY}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # Optional — Gmail API alerting: run the one-time OAuth login locally,

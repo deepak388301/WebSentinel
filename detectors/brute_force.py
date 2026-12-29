@@ -19,10 +19,14 @@ Configuration (environment variables):
 """
 
 import os
+import re
+import time
 from datetime import datetime, timedelta, timezone
 
 FAILURE_THRESHOLD = 5      # attempts
 TIME_WINDOW_SECONDS = 60   # within this many seconds
+
+DASHBOARD_LOGIN_URL = "/websentinel/login"
 
 
 def _get_failure_status_codes():
@@ -39,13 +43,39 @@ def _get_login_paths():
 
 
 def _is_login_endpoint(url: str) -> bool:
-    login_markers = _get_login_paths()
-    url_lower = url.lower()
-    return any(marker in url_lower for marker in login_markers)
+    """Match configured login markers within path segments, not query strings."""
+    path_only = url.lower().split("#", 1)[0].split("?", 1)[0]
+    segments = [
+        re.findall(r"[a-z0-9]+", segment)
+        for segment in path_only.split("/")
+        if segment
+    ]
+    for marker in _get_login_paths():
+        marker_tokens = re.findall(r"[a-z0-9]+", marker)
+        if not marker_tokens:
+            continue
+        marker_length = len(marker_tokens)
+        for tokens in segments:
+            if any(
+                tokens[index:index + marker_length] == marker_tokens
+                for index in range(len(tokens) - marker_length + 1)
+            ):
+                return True
+    return False
+
+
+_last_cleanup_monotonic = 0.0
+_CLEANUP_INTERVAL_SECONDS = 10.0
 
 
 def _cleanup_expired():
-    """Remove attempts older than the time window to avoid unbounded growth."""
+    """Remove attempts older than the time window, throttled to reduce DB churn."""
+    global _last_cleanup_monotonic
+    now = time.monotonic()
+    if now - _last_cleanup_monotonic < _CLEANUP_INTERVAL_SECONDS:
+        return
+    _last_cleanup_monotonic = now
+
     from database.models import db, LoginAttempt
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=TIME_WINDOW_SECONDS)
     LoginAttempt.query.filter(LoginAttempt.timestamp < cutoff).delete()
@@ -59,6 +89,7 @@ def _count_recent(ip: str) -> int:
     return LoginAttempt.query.filter(
         LoginAttempt.ip == ip,
         LoginAttempt.timestamp >= cutoff,
+        LoginAttempt.url != DASHBOARD_LOGIN_URL,
     ).count()
 
 
@@ -73,6 +104,22 @@ def should_preblock(url: str, ip: str) -> bool:
 
     _cleanup_expired()
     return _count_recent(ip) >= FAILURE_THRESHOLD
+
+
+def make_finding(ip: str, count: int) -> dict:
+    """Build the standard Brute Force finding for detector and proxy use."""
+    return {
+        "attack_type": "Brute Force",
+        "confidence": "Very High",
+        "evidence": f"{count} failed login attempts from {ip} "
+                    f"within {TIME_WINDOW_SECONDS} seconds",
+        "mitre_technique": "T1110",
+        "recommendation": (
+            "Implement account lockout or exponential backoff after repeated "
+            "failures, add CAPTCHA after N attempts, and enforce rate limiting "
+            "per IP on authentication endpoints."
+        ),
+    }
 
 
 def detect(data: dict):
@@ -103,16 +150,5 @@ def detect(data: dict):
     count = _count_recent(ip)
 
     if count >= FAILURE_THRESHOLD:
-        return {
-            "attack_type": "Brute Force",
-            "confidence": "Very High",
-            "evidence": f"{count} failed login attempts from {ip} "
-                        f"within {TIME_WINDOW_SECONDS} seconds",
-            "mitre_technique": "T1110",
-            "recommendation": (
-                "Implement account lockout or exponential backoff after repeated "
-                "failures, add CAPTCHA after N attempts, and enforce rate limiting "
-                "per IP on authentication endpoints."
-            ),
-        }
+        return make_finding(ip, count)
     return None

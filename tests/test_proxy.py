@@ -1,10 +1,12 @@
 import os
 import re
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 from database.models import db, Request, Incident
 from proxy_app import (
     create_app, format_uptime, request_to_dict, attack_types_to_label,
-    rewrite_location_header, HOP_BY_HOP_HEADERS,
+    rewrite_location_header, HOP_BY_HOP_HEADERS, _is_suppressed,
+    persist_request_and_incidents,
 )
 from utils.risk_engine import calculate_risk
 from datetime import datetime, timezone
@@ -106,6 +108,14 @@ def test_request_to_dict_basic():
         assert d["severity"] is None
 
 
+def test_request_to_dict_handles_missing_timestamp():
+    req = SimpleNamespace(
+        incidents=[], timestamp=None, ip="10.0.0.1", method="GET",
+        url="/test", status_code=200,
+    )
+    assert request_to_dict(req)["timestamp"] is None
+
+
 # ---- rewrite_location_header tests ----
 
 def test_rewrite_relative_location_unchanged():
@@ -129,6 +139,13 @@ def test_rewrite_same_host_location_rewritten():
         assert "proxy" in result
         assert "backend" not in result
         assert "/dashboard" in result
+
+
+def test_rewrite_scheme_relative_backend_location():
+    app = _make_app(target="http://backend:8000")
+    with app.test_request_context("/test", base_url="http://proxy:8080"):
+        result = rewrite_location_header("//backend:8000/dashboard", "http://backend:8000")
+        assert result == "http://proxy:8080/dashboard"
 
 
 # ---- Dashboard route tests ----
@@ -208,6 +225,28 @@ def test_api_stats_empty_database():
     assert data["security_score"] == 100
 
 
+def test_api_stats_cache_expires():
+    app = _make_app()
+    client = app.test_client()
+    _login(client)
+    first = client.get("/websentinel/api/stats").get_json()
+
+    with app.app_context():
+        db.session.add(Request(
+            ip="10.0.0.2", method="GET", url="/new",
+            headers="{}", payload="", user_agent="test", status_code=200,
+        ))
+        db.session.commit()
+
+    cached = client.get("/websentinel/api/stats").get_json()
+    assert cached["total_requests"] == first["total_requests"]
+
+    with app.app_context():
+        app.extensions["websentinel_stats_cache"]["expires_at"] = 0
+    refreshed = client.get("/websentinel/api/stats").get_json()
+    assert refreshed["total_requests"] == first["total_requests"] + 1
+
+
 def test_api_requests():
     app = _make_app()
     client = app.test_client()
@@ -252,6 +291,57 @@ def test_api_incidents():
     assert isinstance(data, list)
 
 
+def test_incident_persistence_includes_cvss_and_vapt_export():
+    app = _make_app()
+    request_data = {
+        "ip": "10.0.0.2",
+        "method": "POST",
+        "url": "/search",
+        "headers": "{}",
+        "payload": "test",
+        "user_agent": "test",
+    }
+    finding = {
+        "attack_type": "SQL Injection",
+        "severity": "Critical",
+        "confidence": "High",
+        "risk_score": 95,
+        "evidence": "payload ```\n# injected",
+        "recommendation": "Use parameterized queries.",
+        "mitre_technique": "T1190",
+    }
+    with app.app_context(), patch("proxy_app.maybe_alert"), patch("proxy_app.maybe_auto_block"):
+        persist_request_and_incidents(request_data, [finding], 403, True)
+        incident = Incident.query.one()
+        assert incident.cvss_vector == "AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+        assert float(incident.cvss_score) == 9.8
+        assert "does not confirm" in incident.cvss_rationale
+
+    client = app.test_client()
+    _login(client)
+    api_data = client.get("/websentinel/api/incidents").get_json()[0]
+    assert api_data["cvss_score"] == 9.8
+    assert api_data["cvss_severity"] == "Critical"
+    json_export = client.get("/websentinel/api/incidents/export?format=json").get_json()
+    assert json_export[0]["cvss_vector"] == api_data["cvss_vector"]
+    csv_export = client.get("/websentinel/api/incidents/export?format=csv").get_data(as_text=True)
+    assert "cvss_vector" in csv_export
+    assert "9.8" in csv_export
+    page_response = client.get("/websentinel/incidents")
+    assert page_response.status_code == 200
+    assert b"9.8 (Critical)" in page_response.data
+
+    report_response = client.get("/websentinel/api/incidents/export?format=vapt")
+    report = report_response.get_data(as_text=True)
+    assert report_response.status_code == 200
+    assert report_response.mimetype == "text/markdown"
+    assert "9.8 (Critical)" in report
+    assert "Potential Impact" in report
+    assert r"Use parameterized queries\." in report
+    assert "````text\npayload ```\n# injected\n````" in report
+    assert len(re.findall(r"^## (?!#)", report, re.MULTILINE)) == 1
+
+
 def test_api_incidents_filter_by_severity():
     app = _make_app()
     _seed_incident(app, severity="Critical")
@@ -283,6 +373,22 @@ def test_api_incidents_search():
     assert resp.status_code == 200
     data = resp.get_json()
     assert len(data) >= 1
+
+
+def test_incident_export_streams_json_and_csv():
+    app = _make_app()
+    _seed_incident(app)
+    client = app.test_client()
+    _login(client)
+
+    json_response = client.get("/websentinel/api/incidents/export?format=json")
+    assert json_response.status_code == 200
+    assert len(json_response.get_json()) == 1
+
+    csv_response = client.get("/websentinel/api/incidents/export")
+    assert csv_response.status_code == 200
+    assert b"incident_code,attack_type,severity" in csv_response.data
+    assert b"SQL Injection" in csv_response.data
 
 
 def test_api_trend():
@@ -346,6 +452,14 @@ def test_build_trend_correctness():
         assert today_str in labels
         idx = labels.index(today_str)
         assert counts[idx] >= 3
+
+
+def test_suppression_supports_cidr():
+    app = _make_app()
+    app.config["WEBSENTINEL_SUPPRESSION"] = {"ips": ["10.20.0.0/16"], "paths": [], "attack_types": []}
+    with app.app_context():
+        assert _is_suppressed({"ip": "10.20.30.40", "url": "/safe"}, []) is True
+        assert _is_suppressed({"ip": "10.21.30.40", "url": "/safe"}, []) is False
 
 
 def test_api_attack_distribution():

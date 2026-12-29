@@ -29,6 +29,22 @@ def test_non_login_endpoint():
     assert brute_force._is_login_endpoint("/about") is False
     assert brute_force._is_login_endpoint("/api/users") is False
     assert brute_force._is_login_endpoint("/") is False
+    assert brute_force._is_login_endpoint("/author/123") is False
+    assert brute_force._is_login_endpoint("/oauth/token") is False
+    assert brute_force._is_login_endpoint("/administrator") is False
+    assert brute_force._is_login_endpoint("/profile?next=/login") is False
+
+
+def test_login_endpoint_segment_matching():
+    assert brute_force._is_login_endpoint("/user-login") is True
+    assert brute_force._is_login_endpoint("/api/login?next=/profile") is True
+
+
+def test_make_finding():
+    finding = brute_force.make_finding("1.2.3.4", 5)
+    assert finding["attack_type"] == "Brute Force"
+    assert finding["confidence"] == "Very High"
+    assert "5 failed login attempts" in finding["evidence"]
 
 
 def test_detect_returns_none_for_non_login_endpoint():
@@ -149,6 +165,21 @@ def test_shared_across_connections():
 
         assert brute_force._count_recent("10.0.0.1") == brute_force.FAILURE_THRESHOLD
         assert brute_force.should_preblock("/login", "10.0.0.1") is True
+
+
+def test_dashboard_login_rows_do_not_affect_proxy_brute_force():
+    app = _make_app()
+    _reset_db(app)
+    with app.app_context():
+        for i in range(brute_force.FAILURE_THRESHOLD):
+            db.session.add(LoginAttempt(
+                ip="10.0.0.1",
+                url=brute_force.DASHBOARD_LOGIN_URL,
+            ))
+        db.session.commit()
+
+        assert brute_force._count_recent("10.0.0.1") == 0
+        assert brute_force.should_preblock("/login", "10.0.0.1") is False
 
 
 # ---------- Configurable status codes ----------

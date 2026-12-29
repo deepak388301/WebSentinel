@@ -108,6 +108,35 @@ def test_corrupt_gzip_body_forwarded_as_is_with_encoding():
         patch.stopall()
 
 
+def test_gzip_bomb_forwarded_compressed(monkeypatch):
+    """Bound decompression output while preserving the original gzip body."""
+    from proxy_app import MAX_BODY_BYTES, get_request_body
+
+    plain = b"A" * (MAX_BODY_BYTES * 2 + 1024)
+    compressed = gzip.compress(plain)
+    assert len(compressed) < MAX_BODY_BYTES
+
+    class FakeRequest:
+        headers = {"Content-Encoding": "gzip"}
+        remote_addr = "127.0.0.1"
+
+        def get_data(self):
+            return compressed
+
+    monkeypatch.setattr("proxy_app.request", FakeRequest())
+    body, content_encoding = get_request_body()
+
+    assert body == compressed
+    assert content_encoding == "gzip"
+
+
+def test_concatenated_gzip_members_are_decompressed():
+    from proxy_app import _decompress_gzip_limited
+
+    body = gzip.compress(b"first") + gzip.compress(b"second")
+    assert _decompress_gzip_limited(body) == b"firstsecond"
+
+
 # ---- 3. HEAD / OPTIONS ----
 
 def test_head_request_is_proxied():
@@ -340,6 +369,8 @@ def test_oversized_request_rejected_with_413():
         resp = client.post("/big", data=b"x" * (2 * 1024 * 1024))
         assert resp.status_code == 413
         mock_req.request.assert_not_called()
+        with app.app_context():
+            assert Request.query.filter_by(url="/big", status_code=413).count() == 1
     finally:
         patch.stopall()
 

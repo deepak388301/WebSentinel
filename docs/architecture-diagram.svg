@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="700" viewBox="0 0 1200 700">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#333" />
+    </marker>
+    <style>
+      .box { fill:#f8f9fa; stroke:#333; stroke-width:1; rx:6; ry:6 }
+      .title { font: bold 14px sans-serif; fill:#111 }
+      .label { font: 12px sans-serif; fill:#222 }
+      .small { font: 11px sans-serif; fill:#555 }
+      .arrow { stroke:#333; stroke-width:2; fill:none; marker-end:url(#arrow) }
+    </style>
+  </defs>
+
+  <!-- Client -->
+  <rect x="40" y="40" width="160" height="60" class="box" />
+  <text x="120" y="78" class="title" text-anchor="middle">Client / Browser</text>
+
+  <!-- Proxy -->
+  <rect x="240" y="40" width="200" height="80" class="box" />
+  <text x="340" y="70" class="title" text-anchor="middle">Proxy</text>
+  <text x="340" y="88" class="small" text-anchor="middle">proxy_app.py</text>
+
+  <!-- Normalizer -->
+  <rect x="480" y="40" width="180" height="70" class="box" />
+  <text x="570" y="70" class="title" text-anchor="middle">Normalizer</text>
+  <text x="570" y="88" class="small" text-anchor="middle">utils/normalize.py</text>
+
+  <!-- Detector Engine -->
+  <rect x="700" y="20" width="260" height="140" class="box" />
+  <text x="830" y="50" class="title" text-anchor="middle">Detection Engine</text>
+  <text x="830" y="70" class="small" text-anchor="middle">detectors/*</text>
+
+  <!-- Detectors list inside engine -->
+  <g>
+    <rect x="720" y="80" width="90" height="60" class="box" />
+    <text x="765" y="100" class="label" text-anchor="middle">sql.py</text>
+    <rect x="820" y="80" width="90" height="60" class="box" />
+    <text x="865" y="100" class="label" text-anchor="middle">xss.py</text>
+    <rect x="920" y="80" width="90" height="60" class="box" />
+    <text x="965" y="100" class="label" text-anchor="middle">traversal.py</text>
+  </g>
+
+  <!-- Risk engine, alerting, blocklist -->
+  <rect x="240" y="160" width="220" height="80" class="box" />
+  <text x="350" y="190" class="title" text-anchor="middle">Risk Engine</text>
+  <text x="350" y="208" class="small" text-anchor="middle">utils/risk_engine.py</text>
+
+  <rect x="520" y="160" width="160" height="60" class="box" />
+  <text x="600" y="190" class="title" text-anchor="middle">Alerting</text>
+  <text x="600" y="208" class="small" text-anchor="middle">utils/alerting.py</text>
+
+  <rect x="700" y="160" width="160" height="60" class="box" />
+  <text x="780" y="190" class="title" text-anchor="middle">Blocklist</text>
+  <text x="780" y="208" class="small" text-anchor="middle">utils/ip_blocklist.py</text>
+
+  <!-- Database and UI -->
+  <rect x="520" y="260" width="220" height="80" class="box" />
+  <text x="630" y="295" class="title" text-anchor="middle">Database</text>
+  <text x="630" y="313" class="small" text-anchor="middle">database/models.py</text>
+
+  <rect x="880" y="40" width="200" height="80" class="box" />
+  <text x="980" y="70" class="title" text-anchor="middle">Web UI</text>
+  <text x="980" y="88" class="small" text-anchor="middle">templates/ + static/</text>
+
+  <!-- Admin and Background -->
+  <rect x="880" y="140" width="200" height="60" class="box" />
+  <text x="980" y="170" class="label" text-anchor="middle">Admin Console</text>
+
+  <rect x="40" y="160" width="160" height="60" class="box" />
+  <text x="120" y="190" class="label" text-anchor="middle">Background Jobs</text>
+  <text x="120" y="208" class="small" text-anchor="middle">migrations/</text>
+
+  <!-- Arrows -->
+  <path d="M200 70 L240 70" class="arrow" />
+  <path d="M440 70 L480 70" class="arrow" />
+  <path d="M660 70 L700 70" class="arrow" />
+  <path d="M760 140 L760 160 L350 160" class="arrow" />
+  <path d="M830 160 L520 260" class="arrow" />
+  <path d="M700 220 L700 260" class="arrow" />
+  <path d="M680 300 L880 300" class="arrow" />
+  <path d="M980 120 L980 140" class="arrow" />
+  <path d="M120 200 L120 160" class="arrow" />
+
+  <!-- Legend -->
+  <rect x="40" y="540" width="540" height="120" fill="#fff8e6" stroke="#f0c36d" rx="6" ry="6" />
+  <text x="64" y="570" class="title">Legend & Notes</text>
+  <text x="64" y="592" class="small">• Proxy ingests traffic; Normalizer cleans payloads; detectors flag suspicious requests.</text>
+  <text x="64" y="610" class="small">• Risk Engine scores findings; Alerting writes incidents; Blocklist enforces blocks using DB state.</text>
+
+</svg>

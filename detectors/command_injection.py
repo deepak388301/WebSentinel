@@ -10,6 +10,16 @@ import re
 # Each tuple is (compiled regex, evidence, confidence).
 COMMAND_INJECTION_PATTERNS = [
     (re.compile(r";\s*rm\b", re.IGNORECASE), "Semicolon-separated rm command detected", "Very High"),
+    # Generic: shell metacharacter followed by any common command name.
+    # Catches ; ls, | whoami, && cat /etc/passwd, & ping, ; python -c ...
+    (re.compile(
+        r"(?:;|\||&&|&)\s*(?:ls|dir|pwd|cd|cat|type|head|tail|more|less|id|whoami|"
+        r"uname|hostname|ps|top|kill|nc|netcat|curl|wget|ping|nslookup|dig|"
+        r"sh|bash|zsh|dash|ksh|csh|python|perl|ruby|php|node|"
+        r"rm|mv|cp|chmod|chown|echo|printf|base64|xxd|"
+        r"find|grep|awk|sed|sort|uniq|tr)\b",
+        re.IGNORECASE,
+    ), "Shell metacharacter followed by command name detected", "High"),
     (re.compile(r"\|\s*nc\b", re.IGNORECASE), "Pipe to netcat detected", "Very High"),
     (re.compile(r"\|\s*bash\b", re.IGNORECASE), "Pipe to bash detected", "Very High"),
     (re.compile(r"`[^`]*`", re.IGNORECASE), "Backtick command substitution detected", "High"),

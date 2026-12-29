@@ -36,9 +36,12 @@ Requests are blocked (403) if:
 
 import os
 import json
-import gzip
+import html
+import re
+import zlib
 import logging
 import secrets
+import time
 import requests as upstream_requests
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, urlunsplit
@@ -51,7 +54,7 @@ from dotenv import load_dotenv
 # set env vars first are unaffected.
 load_dotenv()
 
-from flask import Flask, Blueprint, request, Response, render_template, jsonify, current_app, session, redirect, url_for, flash
+from flask import Flask, Blueprint, request, Response, render_template, jsonify, current_app, session, redirect, url_for, flash, stream_with_context
 from flask_migrate import Migrate
 from flask_wtf.csrf import CSRFProtect
 from sqlalchemy import func, or_
@@ -61,10 +64,12 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from database.models import db, Request as RequestModel, Incident, _utc_to_ist
 from detectors import run_pre_forward_detectors, brute_force
 from utils.risk_engine import calculate_risk
+from utils.cvss import default_cvss_for, potential_impact_for, score_vector, severity_from_score
 from utils.reference_helpers import get_mitre_info, get_owasp_info
 from utils.alerting import maybe_alert
 from utils.ip_blocklist import is_blocked, maybe_auto_block
 from utils.rate_limit import is_rate_limited, seconds_until_reset
+from utils.request_view import RequestView
 from utils.targets import (
     normalize_target_url,
     is_private_target,
@@ -81,11 +86,12 @@ logger = logging.getLogger("websentinel")
 # then initialized against the app in create_app().
 csrf = CSRFProtect()
 
-# Critical and High severity findings are ALWAYS blocked (403 Forbidden).
-# Medium/Low are logged but still forwarded, since blocking on
-# low-confidence findings would hurt real users more than it helps (a
-# classic WAF false-positive problem you'll want to tune per deployment).
-BLOCK_SEVERITIES = {"Critical", "High"}
+# Severities that trigger alerting + automatic IP blocking. Request
+# blocking is decided separately in _should_block() (confidence-based:
+# a single Very High confidence finding, or two or more distinct attack
+# types). This set only controls the side effects — email alerts and
+# auto-blocking the source IP.
+ALERT_SEVERITIES = {"Critical", "High"}
 
 DEFAULT_TARGET_URL = "http://127.0.0.1:9000"
 APP_STARTED_AT = datetime.now(timezone.utc)
@@ -125,8 +131,12 @@ def rewrite_location_header(location: str, target_url: str) -> str:
     if not parsed_loc.scheme and not parsed_loc.netloc:
         return location  # relative — already safe, resolves against the proxy
 
+    # Scheme-relative URLs (//backend/path) inherit the proxy's scheme.
+    loc_scheme = parsed_loc.scheme or request.scheme
+    loc_netloc = parsed_loc.netloc
+
     parsed_target = urlsplit(target_url)
-    if (parsed_loc.scheme, parsed_loc.netloc) != (parsed_target.scheme, parsed_target.netloc):
+    if (loc_scheme, loc_netloc) != (parsed_target.scheme, parsed_target.netloc):
         return location  # points elsewhere entirely — leave it, not our concern here
 
     proxy_scheme = request.scheme
@@ -189,7 +199,13 @@ def init_app(app, database_uri=None, target_url=None):
 
 def create_app(database_uri=None, target_url=None):
     app = Flask(__name__)
-    app.config["SECRET_KEY"] = os.environ.get("WEBSENTINEL_SECRET_KEY", secrets.token_hex(32))
+    _secret_key = os.environ.get("WEBSENTINEL_SECRET_KEY", "").strip()
+    if not _secret_key:
+        raise RuntimeError(
+            "WEBSENTINEL_SECRET_KEY must be set — refusing to start with a "
+            "per-process random key (would break sessions across Gunicorn workers)."
+        )
+    app.config["SECRET_KEY"] = _secret_key
     init_app(app, database_uri, target_url)
 
     # Session cookie security flags
@@ -224,6 +240,30 @@ def create_app(database_uri=None, target_url=None):
     app.config["WEBSENTINEL_ADMIN_HASH"] = generate_password_hash(_admin_pass)
 
     app.register_blueprint(websentinel_bp)
+
+    @app.errorhandler(413)
+    def too_large(_e):
+        """Log request metadata before rejecting an oversized request body."""
+        try:
+            rec = RequestModel(
+                ip=get_client_ip(),
+                method=request.method,
+                url=request.path,
+                headers=json.dumps(dict(request.headers)),
+                payload="",
+                user_agent=request.headers.get("User-Agent", ""),
+                status_code=413,
+            )
+            db.session.add(rec)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+        return Response(
+            "<h1>413 Payload Too Large</h1>"
+            "<p>Request body exceeds the configured limit.</p>",
+            status=413,
+            mimetype="text/html",
+        )
 
     # CSRF protection for dashboard routes — proxy() is explicitly exempted.
     csrf.init_app(app)
@@ -272,6 +312,8 @@ def create_app(database_uri=None, target_url=None):
         if dt is None:
             return "N/A"
         return _utc_to_ist(dt).strftime("%Y-%m-%d %H:%M:%S IST")
+
+    app.add_template_filter(severity_from_score, "cvss_severity")
 
     @app.context_processor
     def inject_reference_helpers():
@@ -327,6 +369,21 @@ def format_uptime(start_time):
 # old incidents age out, instead of being permanently depressed by
 # historical traffic.
 SCORE_WINDOW_HOURS = 24
+_STATS_CACHE_TTL_SECONDS = 5.0
+
+
+def _get_stats_cache():
+    cache = current_app.extensions.get("websentinel_stats_cache")
+    if cache is None or time.monotonic() >= cache["expires_at"]:
+        return None
+    return cache["payload"]
+
+
+def _set_stats_cache(payload):
+    current_app.extensions["websentinel_stats_cache"] = {
+        "payload": payload,
+        "expires_at": time.monotonic() + _STATS_CACHE_TTL_SECONDS,
+    }
 
 # Penalty weights per severity level.
 SEVERITY_PENALTY = {
@@ -425,12 +482,12 @@ def build_trend(days=7):
             continue
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
-        day = created_at.date().isoformat()
+        day = _utc_to_ist(created_at).date().isoformat()
         row_map[day] = row_map.get(day, 0) + 1
     labels = []
     counts = []
     for i in range(days - 1, -1, -1):
-        day = (datetime.now(timezone.utc) - timedelta(days=i)).date().isoformat()
+        day = _utc_to_ist(datetime.now(timezone.utc) - timedelta(days=i)).date().isoformat()
         labels.append(day)
         counts.append(row_map.get(day, 0))
     return labels, counts
@@ -440,7 +497,7 @@ def request_to_dict(req):
     attacks = [incident.attack_type for incident in req.incidents]
     severity = req.incidents[0].severity if req.incidents else None
     return {
-        "timestamp": _utc_to_ist(req.timestamp).strftime("%Y-%m-%d %H:%M:%S"),
+        "timestamp": _utc_to_ist(req.timestamp).strftime("%Y-%m-%d %H:%M:%S") if req.timestamp else None,
         "ip": req.ip,
         "method": req.method,
         "path": req.url,
@@ -460,10 +517,36 @@ def attack_types_to_label(attacks):
 # ---------------------------------------------------------------------
 # Core inspection logic — shared by every proxied request
 # ---------------------------------------------------------------------
-# Decompressed bodies larger than this are not decompressed at all — the
-# original (compressed) body is forwarded instead, keeping memory and the
-# stored payload column bounded.
+# Maximum expanded body size inspected/forwarded in decoded form. Larger
+# gzip bodies are forwarded in their original compressed form.
 MAX_BODY_BYTES = 4 * 1024 * 1024
+
+
+def _decompress_gzip_limited(raw: bytes):
+    """Return decompressed bytes, or None when output exceeds MAX_BODY_BYTES."""
+    if not raw:
+        raise EOFError("empty gzip stream")
+
+    output = bytearray()
+    pending = raw
+    member_found = False
+    while pending:
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        member = decompressor.decompress(
+            pending, MAX_BODY_BYTES + 1 - len(output)
+        )
+        output.extend(member)
+        if len(output) > MAX_BODY_BYTES or decompressor.unconsumed_tail:
+            return None
+        if not decompressor.eof:
+            raise EOFError("incomplete gzip stream")
+
+        member_found = True
+        pending = decompressor.unused_data
+
+    if not member_found:
+        raise EOFError("no gzip member found")
+    return bytes(output)
 
 
 def get_client_ip():
@@ -501,14 +584,14 @@ def get_request_body():
     if encoding != "gzip":
         return raw, None
     try:
-        decompressed = gzip.decompress(raw)
-    except (OSError, EOFError):
+        decompressed = _decompress_gzip_limited(raw)
+    except (OSError, EOFError, zlib.error):
         logger.warning(
             "Failed to decompress gzip request body from %s — forwarding as-is.",
             get_client_ip(),
         )
         return raw, encoding
-    if len(decompressed) > MAX_BODY_BYTES:
+    if decompressed is None:
         logger.warning(
             "Gzip body from %s decompresses beyond %d bytes — forwarding compressed.",
             get_client_ip(), MAX_BODY_BYTES,
@@ -517,27 +600,40 @@ def get_request_body():
     return decompressed, None
 
 
+def build_current_request_view():
+    """Assemble a RequestView from the live Flask request.
+
+    Split out from inspect_request() so that other consumers (feature
+    extraction) can obtain the same view without duplicating the read of the
+    request body. The body is returned still content-encoded when
+    decompression failed, exactly as before this refactor.
+    """
+    body_bytes, _ = get_request_body()
+    return RequestView(
+        ip=get_client_ip(),
+        method=request.method,
+        path_text=request.path,
+        query_bytes=request.query_string,
+        body_bytes=body_bytes,
+        headers=request.headers,
+        user_agent=request.headers.get("User-Agent", ""),
+    )
+
+
 def inspect_request():
-    """Builds the same 'data' dict shape the detectors already expect
-    (see detectors/*.py), runs the PRE-FORWARD Detection Engine
-    (request-only detectors for early blocking), and returns (data, findings).
-    Post-response detectors (brute_force) run separately after upstream response."""
-    query_payload = request.query_string.decode("utf-8", errors="ignore")
-    body_payload, _ = get_request_body()
-    try:
-        body_payload = body_payload.decode("utf-8", errors="ignore")
-    except Exception:
-        body_payload = ""
+    """Builds the 'data' dict the detectors already expect (see
+    detectors/*.py), runs the PRE-FORWARD Detection Engine (request-only
+    detectors for early blocking), and returns (data, findings).
+    Post-response detectors (brute_force) run separately after the upstream
+    response.
 
-    data = {
-        "ip": get_client_ip(),
-        "method": request.method,
-        "url": request.path,
-        "headers": json.dumps(dict(request.headers)),
-        "payload": f"{query_payload} {body_payload}".strip(),
-        "user_agent": request.headers.get("User-Agent", ""),
-    }
-
+    The dict itself is produced by utils.request_view.RequestView.legacy_data()
+    so that offline consumers (ML corpus, feature extraction, evaluation)
+    build byte-identical dicts instead of hand-rolling their own. The exact
+    output is pinned by tests/fixtures/request_view_golden.json, captured
+    before this refactor — see tests/test_request_view_equivalence.py.
+    """
+    data = build_current_request_view().legacy_data()
     findings = run_pre_forward_detectors(data)
     return data, findings
 
@@ -553,8 +649,21 @@ def persist_request_and_incidents(data, findings, status_code, blocked):
 
     persisted = []
     for idx, finding in enumerate(findings):
+        # Detector findings are raw; the proxy scores copies for block
+        # decisions, while persistence scores raw findings for storage.
         if "risk_score" not in finding:
             finding = calculate_risk(finding)
+        cvss_vector = finding.get("cvss_vector")
+        if cvss_vector is None:
+            cvss_vector, cvss_score, cvss_rationale = default_cvss_for(
+                finding["attack_type"]
+            )
+        else:
+            cvss_score = score_vector(cvss_vector)
+            cvss_rationale = finding.get(
+                "cvss_rationale",
+                "Detector-supplied vector; review the metric assumptions against a validated vulnerability before reporting.",
+            )
         incident = Incident(
             incident_code=f"INC-{req_record.id:05d}-{idx}",
             request_id=req_record.id,
@@ -565,6 +674,9 @@ def persist_request_and_incidents(data, findings, status_code, blocked):
             evidence=finding["evidence"],
             recommendation=finding["recommendation"],
             mitre_technique=finding["mitre_technique"],
+            cvss_vector=cvss_vector,
+            cvss_score=cvss_score,
+            cvss_rationale=cvss_rationale,
             status="Blocked" if blocked else "Open",
         )
         db.session.add(incident)
@@ -573,7 +685,7 @@ def persist_request_and_incidents(data, findings, status_code, blocked):
         db.session.commit()
 
     for incident in persisted:
-        if incident.severity in BLOCK_SEVERITIES:
+        if incident.severity in ALERT_SEVERITIES:
             maybe_alert(incident)
             req_ip = incident.request.ip if incident.request else None
             if req_ip:
@@ -586,9 +698,20 @@ def _is_suppressed(data, findings):
     ip = data.get("ip", "")
     url = data.get("url", "")
     # Check IP suppression
+    import ipaddress as _ipaddress
+    try:
+        ip_obj = _ipaddress.ip_address(ip)
+    except ValueError:
+        ip_obj = None
     for pattern in supp.get("ips", []):
         if ip == pattern or ip.startswith(pattern + "."):
             return True
+        if ip_obj is not None and "/" in pattern:
+            try:
+                if ip_obj in _ipaddress.ip_network(pattern, strict=False):
+                    return True
+            except ValueError:
+                pass
     # Check path suppression
     for prefix in supp.get("paths", []):
         if url.startswith(prefix):
@@ -634,9 +757,9 @@ def login():
     if session.get("authenticated"):
         return redirect(url_for("websentinel.dashboard_home"))
 
-    # Rate-limit: reuse the same threshold and window as detectors/brute_force.py
-    _LOGIN_ATTEMPT_THRESHOLD = 5
-    _LOGIN_WINDOW_SECONDS = 60
+    # Rate-limit: reuse the threshold and window from brute_force so they cannot drift.
+    _LOGIN_ATTEMPT_THRESHOLD = brute_force.FAILURE_THRESHOLD
+    _LOGIN_WINDOW_SECONDS = brute_force.TIME_WINDOW_SECONDS
 
     error = None
     if request.method == "POST":
@@ -645,7 +768,7 @@ def login():
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=_LOGIN_WINDOW_SECONDS)
         recent_fails = LoginAttempt.query.filter(
             LoginAttempt.ip == client_ip,
-            LoginAttempt.url == "/websentinel/login",
+            LoginAttempt.url == brute_force.DASHBOARD_LOGIN_URL,
             LoginAttempt.timestamp >= cutoff,
         ).count()
         if recent_fails >= _LOGIN_ATTEMPT_THRESHOLD:
@@ -661,7 +784,7 @@ def login():
             return redirect(url_for("websentinel.dashboard_home"))
 
         # Record failed attempt
-        attempt = LoginAttempt(ip=client_ip, url="/websentinel/login")
+        attempt = LoginAttempt(ip=client_ip, url=brute_force.DASHBOARD_LOGIN_URL)
         db.session.add(attempt)
         db.session.commit()
         error = "Invalid credentials."
@@ -764,8 +887,12 @@ def api_stats():
         security_score   – 0-100 integer; starts at 100, decays with incidents
         target           – upstream URL the proxy forwards to
         uptime           – human-readable uptime string
-        last_updated     – ISO-8601 UTC timestamp of when stats were computed
+        last_updated     – IST timestamp (%Y-%m-%d %H:%M:%S) when stats were computed
     """
+    cached = _get_stats_cache()
+    if cached is not None:
+        return jsonify(cached)
+
     total_requests = RequestModel.query.count()
     total_incidents = Incident.query.count()
 
@@ -789,7 +916,7 @@ def api_stats():
     # Rolling-window score: only incidents from the last 24 hours count.
     security_score = compute_security_score()
 
-    return jsonify({
+    payload = {
         "total_requests": total_requests,
         "total_incidents": total_incidents,
         "critical": critical,
@@ -801,7 +928,9 @@ def api_stats():
         "target": get_active_target_url(),
         "uptime": format_uptime(APP_STARTED_AT),
         "last_updated": _utc_to_ist(datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S"),
-    })
+    }
+    _set_stats_cache(payload)
+    return jsonify(payload)
 
 
 @websentinel_bp.route("/api/requests")
@@ -858,6 +987,10 @@ def _incident_to_dict(i):
         "mitre_technique": i.mitre_technique,
         "mitre_name": get_mitre_info(i.mitre_technique),
         "owasp_technique": get_owasp_info(i.mitre_technique),
+        "cvss_vector": i.cvss_vector,
+        "cvss_score": float(i.cvss_score) if i.cvss_score is not None else None,
+        "cvss_severity": severity_from_score(i.cvss_score) if i.cvss_score is not None else None,
+        "cvss_rationale": i.cvss_rationale,
     }
 
 
@@ -872,32 +1005,115 @@ def api_incidents():
 @login_required
 def api_incidents_export():
     fmt = request.args.get("format", "csv")
-    incidents = _filter_incidents_query().order_by(Incident.id.desc()).all()
-    rows = [_incident_to_dict(i) for i in incidents]
+    filtered_query = _filter_incidents_query()
+    incidents = filtered_query.order_by(Incident.id.desc()).yield_per(500)
 
     if fmt == "json":
-        from flask import Response as FlaskResponse
-        import json as json_lib
-        payload = json_lib.dumps(rows, indent=2)
-        return FlaskResponse(
-            payload,
+        def generate_json():
+            yield "["
+            first = True
+            for incident in incidents:
+                if not first:
+                    yield ","
+                yield json.dumps(_incident_to_dict(incident))
+                first = False
+            yield "]"
+
+        return Response(
+            stream_with_context(generate_json()),
             mimetype="application/json",
             headers={"Content-Disposition": "attachment; filename=incidents.json"},
         )
 
-    import csv, io
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=[
+    if fmt == "vapt":
+        total = filtered_query.count()
+
+        def markdown_value(value):
+            text = str(value if value is not None else "N/A")
+            text = html.escape(text.replace("\r", " ").replace("\n", " "), quote=True)
+            return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>])", r"\\\1", text)
+
+        def evidence_fence(value):
+            text = str(value or "")
+            longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+            fence = "`" * max(3, longest + 1)
+            return f"{fence}text\n{text}\n{fence}"
+
+        def generate_vapt():
+            yield "# WebSentinel VAPT Report\n\n"
+            yield (
+                "> CVSS v3.1 scores are indicative default scenarios based on attack type. "
+                "A detector alert is not proof of a confirmed vulnerability, successful "
+                "exploitation, or the stated impact. Validate the affected system and "
+                "CVSS metrics before treating a score as a vulnerability rating.\n\n"
+            )
+            yield f"**Incidents in this report:** {total}\n\n---\n\n"
+            for incident in incidents:
+                row = _incident_to_dict(incident)
+                yield f"## {markdown_value(row['incident_code'])} — {markdown_value(row['attack_type'])}\n\n"
+                yield f"- **Detected severity:** {markdown_value(row['severity'])}\n"
+                yield f"- **Detection confidence:** {markdown_value(row['confidence'])}\n"
+                yield f"- **WebSentinel risk score:** {markdown_value(row['risk_score'])}\n"
+                yield f"- **Status:** {markdown_value(row['status'])}\n"
+                yield f"- **Source:** {markdown_value(row['ip'])}\n"
+                yield f"- **Path:** {markdown_value(row['path'])}\n"
+                yield f"- **Detected at:** {markdown_value(row['timestamp'])}\n"
+                if row["cvss_score"] is None:
+                    yield "- **CVSS v3.1 estimate:** Not available (legacy incident)\n\n"
+                else:
+                    yield (
+                        f"- **CVSS v3.1 estimate:** {row['cvss_score']:.1f} "
+                        f"({markdown_value(row['cvss_severity'])})\n"
+                    )
+                    yield f"- **Vector:** `{markdown_value(row['cvss_vector'])}`\n\n"
+                yield f"### Potential Impact\n\n{markdown_value(potential_impact_for(row['attack_type']))}\n\n"
+                if row["cvss_rationale"]:
+                    yield f"### CVSS Assumptions\n\n{markdown_value(row['cvss_rationale'])}\n\n"
+                yield f"### Evidence\n\n{evidence_fence(row['evidence'])}\n\n"
+                yield f"### Remediation\n\n{markdown_value(row['recommendation'])}\n\n"
+                references = []
+                if row["mitre_technique"]:
+                    references.append(
+                        f"MITRE ATT&CK {markdown_value(row['mitre_technique'])}: "
+                        f"{markdown_value(row['mitre_name'])}"
+                    )
+                if row["owasp_technique"]:
+                    references.append(f"OWASP: {markdown_value(row['owasp_technique'])}")
+                if references:
+                    yield "### References\n\n" + "\n".join(f"- {item}" for item in references) + "\n\n"
+                yield "---\n\n"
+
+        return Response(
+            stream_with_context(generate_vapt()),
+            mimetype="text/markdown",
+            headers={"Content-Disposition": "attachment; filename=websentinel-vapt-report.md"},
+        )
+
+    import csv
+    import io
+    fieldnames = [
         "incident_code", "attack_type", "severity", "status", "confidence",
         "risk_score", "ip", "path", "timestamp", "evidence", "recommendation",
         "mitre_technique", "mitre_name", "owasp_technique",
-    ])
-    writer.writeheader()
-    for r in rows:
-        writer.writerow({k: r.get(k, "") for k in writer.fieldnames})
-    from flask import Response as FlaskResponse
-    return FlaskResponse(
-        buf.getvalue(),
+        "cvss_vector", "cvss_score", "cvss_severity", "cvss_rationale",
+    ]
+
+    def generate_csv():
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+        for incident in incidents:
+            row = _incident_to_dict(incident)
+            writer.writerow({key: row.get(key, "") for key in fieldnames})
+            yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate(0)
+
+    return Response(
+        stream_with_context(generate_csv()),
         mimetype="text/csv",
         headers={"Content-Disposition": "attachment; filename=incidents.csv"},
     )
@@ -1292,6 +1508,7 @@ def proxy(path):
         )
 
     data, findings = inspect_request()
+    # calculate_risk mutates its input; retain raw detector findings for persistence.
     scored_findings = [calculate_risk(dict(f)) for f in findings]
     # Target selection replaces the static TARGET_URL lookup at the Forward
     # step only — it runs after inspection/blocking, so a request can never
@@ -1308,18 +1525,15 @@ def proxy(path):
 
     if should_block or brute_force_repeat_offender:
         if brute_force_repeat_offender and not should_block:
-            findings = findings + [calculate_risk({
-                "attack_type": "Brute Force",
-                "confidence": "High",
-                "evidence": f"Repeat offender: {data['ip']} already exceeded the "
-                             f"failed-login threshold on this endpoint",
-                "mitre_technique": "T1110",
-                "recommendation": (
-                    "Implement account lockout or exponential backoff after repeated "
-                    "failures, add CAPTCHA after N attempts, and enforce rate limiting "
-                    "per IP on authentication endpoints."
-                ),
-            })]
+            repeat_finding = brute_force.make_finding(
+                data["ip"], brute_force.FAILURE_THRESHOLD
+            )
+            repeat_finding["confidence"] = "High"
+            repeat_finding["evidence"] = (
+                f"Repeat offender: {data['ip']} already exceeded the "
+                "failed-login threshold on this endpoint"
+            )
+            findings = findings + [calculate_risk(repeat_finding)]
         persist_request_and_incidents(data, findings, status_code=403, blocked=True)
         return Response(
             "<h1>403 Forbidden</h1><p>Request blocked by WebSentinel — "

@@ -3,11 +3,12 @@
 <div class="d-flex flex-column flex-md-row justify-content-between align-items-start gap-3 mb-4">
     <div>
         <h3 class="mb-2">Incidents</h3>
-        <p class="text-muted mb-0">Full incident history, searchable and filterable for faster triage.</p>
+        <p class="text-muted mb-0">Full incident history, searchable and filterable for faster triage. CVSS values are indicative scenarios, not confirmed vulnerability ratings.</p>
     </div>
     <div class="btn-group btn-group-sm">
         <button class="btn btn-outline-light" id="exportCsv">Download CSV</button>
         <button class="btn btn-outline-light" id="exportJson">Download JSON</button>
+        <button class="btn btn-outline-light" id="exportVapt">Download VAPT report</button>
     </div>
 </div>
 
@@ -52,6 +53,7 @@
                     <th>Status</th>
                     <th>Confidence</th>
                     <th>Risk</th>
+                    <th>CVSS v3.1</th>
                     <th>IP</th>
                     <th>Path</th>
                     <th>Timestamp</th>
@@ -66,6 +68,10 @@
                     "status": i.status,
                     "confidence": i.confidence,
                     "risk_score": i.risk_score,
+                    "cvss_vector": i.cvss_vector,
+                    "cvss_score": (i.cvss_score | float) if i.cvss_score is not none else none,
+                    "cvss_severity": (i.cvss_score | float) | cvss_severity if i.cvss_score is not none else none,
+                    "cvss_rationale": i.cvss_rationale,
                     "ip": i.request.ip if i.request else "N/A",
                     "path": i.request.url if i.request else "N/A",
                     "timestamp": "{{ i.created_at | ist }}",
@@ -81,18 +87,20 @@
                     <td><span class="badge bg-{{ 'danger' if i.status == 'Blocked' else 'warning text-dark' }}">{{ i.status }}</span></td>
                     <td>{{ i.confidence }}</td>
                     <td>{{ i.risk_score }}</td>
+                    <td>{{ '%.1f'|format(i.cvss_score) ~ ' (' ~ (i.cvss_score|float|cvss_severity) ~ ')' if i.cvss_score is not none else 'N/A' }}</td>
                     <td>{{ i.request.ip if i.request else 'N/A' }}</td>
                     <td><code>{{ i.request.url if i.request else 'N/A' }}</code></td>
                     <td>{{ i.created_at | ist }}</td>
                 </tr>
                 <tr class="detail-row d-none bg-white">
-                    <td colspan="9" class="ps-4">
+                    <td colspan="10" class="ps-4">
                         <div class="row g-3">
                             <div class="col-md-2"><strong>Evidence</strong><p class="mb-0 text-break">{{ i.evidence }}</p></div>
                             <div class="col-md-2"><strong>Recommendation</strong><p class="mb-0 text-break">{{ i.recommendation }}</p></div>
                             <div class="col-md-2"><strong>MITRE</strong><p class="mb-0">{{ get_mitre_info(i.mitre_technique) }}</p></div>
                             <div class="col-md-2"><strong>OWASP</strong><p class="mb-0">{{ get_owasp_info(i.mitre_technique) }}</p></div>
-                            <div class="col-md-4 text-end">
+                            <div class="col-md-4"><strong>CVSS vector</strong><p class="mb-0 text-break"><code>{{ i.cvss_vector or 'Not available' }}</code></p><p class="mb-0 text-break">{{ i.cvss_rationale or 'Legacy incident; no CVSS estimate stored.' }}</p></div>
+                            <div class="col-md-12 text-end">
                                 {% if i.request and i.request.ip %}
                                 <form method="POST" action="/websentinel/block-ip" style="display:inline">
                                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
@@ -147,18 +155,20 @@ function renderIncidents(items) {
             <td><span class="badge bg-${statusClass(item.status)}">${escapeHtml(item.status)}</span></td>
             <td>${escapeHtml(item.confidence)}</td>
             <td>${escapeHtml(item.risk_score)}</td>
+            <td>${item.cvss_score === null || item.cvss_score === undefined ? 'N/A' : `${escapeHtml(Number(item.cvss_score).toFixed(1))} (${escapeHtml(item.cvss_severity || 'N/A')})`}</td>
             <td>${escapeHtml(item.ip || 'N/A')}</td>
             <td><code>${escapeHtml(item.path || 'N/A')}</code></td>
             <td>${formatTimestamp(item.timestamp)}</td>
         </tr>
         <tr class="detail-row d-none bg-white">
-            <td colspan="9" class="ps-4">
+            <td colspan="10" class="ps-4">
                 <div class="row g-3">
                     <div class="col-md-2"><strong>Evidence</strong><p class="mb-0 text-break">${escapeHtml(item.evidence)}</p></div>
                     <div class="col-md-2"><strong>Recommendation</strong><p class="mb-0 text-break">${escapeHtml(item.recommendation)}</p></div>
                     <div class="col-md-2"><strong>MITRE</strong><p class="mb-0">${escapeHtml(item.mitre_name || 'N/A')}</p></div>
                     <div class="col-md-2"><strong>OWASP</strong><p class="mb-0">${escapeHtml(item.owasp_technique || '\u2014')}</p></div>
-                    <div class="col-md-4 text-end">
+                    <div class="col-md-4"><strong>CVSS vector</strong><p class="mb-0 text-break"><code>${escapeHtml(item.cvss_vector || 'Not available')}</code></p><p class="mb-0 text-break">${escapeHtml(item.cvss_rationale || 'Legacy incident; no CVSS estimate stored.')}</p></div>
+                    <div class="col-md-12 text-end">
                         ${item.ip ? `<form method="POST" action="/websentinel/block-ip" style="display:inline"><input type="hidden" name="csrf_token" value="${CSRF_TOKEN}"><input type="hidden" name="ip" value="${escapeHtml(item.ip)}"><input type="hidden" name="reason" value="Manual: blocked by analyst from incident ${escapeHtml(item.incident_code)}"><button type="submit" class="btn btn-sm btn-outline-danger">Block IP ${escapeHtml(item.ip)}</button></form>` : ''}
                     </div>
                 </div>
@@ -213,6 +223,7 @@ statusFilter.addEventListener('change', fetchIncidents);
 refreshButton.addEventListener('click', fetchIncidents);
 exportButton.addEventListener('click', () => exportIncidents('csv'));
 document.getElementById('exportJson').addEventListener('click', e => { e.preventDefault(); exportIncidents('json'); });
+document.getElementById('exportVapt').addEventListener('click', e => { e.preventDefault(); exportIncidents('vapt'); });
 initToggleButtons();
 {% raw %}fetchIncidents();{% endraw %}
 </script>
